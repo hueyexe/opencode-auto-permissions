@@ -362,7 +362,7 @@ describe("server plugin", () => {
     }
   })
 
-  test("uses configured model and variant on V2 server reviews", async () => {
+  test.each([false, true])("uses the configured model and variant for V2 permission events (shadow=%s)", async (shadow) => {
     const replies: Array<Record<string, unknown>> = []
     const generatedModels: unknown[] = []
     const pending = [
@@ -373,7 +373,7 @@ describe("server plugin", () => {
     let subscriptionSignal: AbortSignal | undefined
 
     const context: any = {
-      options: { model: "google-antigravity/gemini-3.8-flash", variant: "low" },
+      options: { model: "google-antigravity/gemini-3.8-flash", variant: "low", shadow },
       location: { directory: "/repo-a" },
       agent: {
         transform: async (fn: (draft: any) => void) => {
@@ -426,6 +426,9 @@ describe("server plugin", () => {
       },
     }
 
+    if (shadow) {
+      context.permission.hook = () => { throw new Error("Shadow review must not delay the prompt") }
+    }
     const cleanup = await server.setup(context)
     try {
       queue.push({
@@ -437,7 +440,127 @@ describe("server plugin", () => {
       await new Promise((resolve) => setTimeout(resolve, 150))
 
       expect(generatedModels).toEqual([{ providerID: "google-antigravity", id: "gemini-3.8-flash", variant: "low" }])
-      expect(replies).toEqual([{ sessionID: "ses_root", requestID: "per_model", decision: "once" }])
+      expect(replies).toEqual(shadow ? [] : [{ sessionID: "ses_root", requestID: "per_model", decision: "once" }])
+    } finally {
+      await cleanup?.()
+    }
+  })
+
+  test("reviews asks through the V2 evaluate hook before a prompt exists", async () => {
+    const callbacks = new Map<string, (input: any) => Promise<void>>()
+    const disposed: boolean[] = []
+    let subscribed = false
+    let generated = 0
+    const context: any = {
+      options: {},
+      location: { directory: "/repo-a" },
+      agent: { transform: async (fn: (draft: any) => void) => fn({ update: () => {} }) },
+      permission: {
+        hook: async (name: string, callback: (input: any) => Promise<void>) => {
+          callbacks.set(name, callback)
+          return { dispose: async () => { disposed.push(true) } }
+        },
+      },
+      event: {
+        subscribe() {
+          subscribed = true
+          return { [Symbol.asyncIterator]: () => ({ async next() { return { done: true, value: undefined } } }) }
+        },
+      },
+      session: {
+        get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, location: { directory: "/repo-a" } }),
+        context: async () => [
+          { id: "msg_1", type: "user", role: "user", text: "Run the tests.", model: { providerID: "example", modelID: "main" } },
+        ],
+        create: async () => ({ id: "ses_review" }),
+        generate: async () => {
+          generated++
+          return { text: '{"decision":"allow","reasonCode":"ok","reason":"Allowed."}' }
+        },
+        remove: async () => {},
+      },
+    }
+
+    const cleanup = await server.setup(context)
+    try {
+      const callback = callbacks.get("evaluate")
+      expect(callback).toBeDefined()
+
+      const allowed: any = { sessionID: "ses_root", agent: "build", action: "shell", resources: ["pnpm add left-pad"], effect: "ask" }
+      await callback!(allowed)
+      expect(allowed.effect).toBe("allow")
+      expect(generated).toBe(1)
+
+      // The hidden reviewer's own permission checks never trigger a new review.
+      const reviewer: any = { sessionID: "ses_review", agent: "auto-permissions-reviewer", action: "read", resources: ["*"], effect: "ask" }
+      await callback!(reviewer)
+      expect(reviewer.effect).toBe("ask")
+      expect(generated).toBe(1)
+
+      // Non-ask evaluations are left untouched.
+      const alreadyAllowed: any = { sessionID: "ses_root", agent: "build", action: "read", resources: ["README.md"], effect: "allow" }
+      await callback!(alreadyAllowed)
+      expect(alreadyAllowed.effect).toBe("allow")
+
+      expect(subscribed).toBeFalse()
+    } finally {
+      await cleanup?.()
+    }
+    expect(disposed).toHaveLength(1)
+  })
+
+  test.each([
+    { askOnUncertainty: false, verdict: "deny", effect: "deny" },
+    { askOnUncertainty: true, verdict: "allow", effect: "allow" },
+    { askOnUncertainty: true, verdict: "deny", effect: "deny" },
+    { askOnUncertainty: true, verdict: "ask", effect: "ask" },
+    { askOnUncertainty: false, verdict: "ask", effect: "deny" },
+    { askOnUncertainty: true, verdict: "invalid", effect: "deny" },
+    { askOnUncertainty: true, verdict: "invalid", shadow: true, effect: "ask" },
+  ])("evaluate: $verdict with askOnUncertainty=$askOnUncertainty yields $effect", async ({ askOnUncertainty, verdict, effect, shadow = false }) => {
+    const callbacks = new Map<string, (input: any) => Promise<void>>()
+    const prompts: string[] = []
+    const reason = "Review of the requested cleanup."
+    const context: any = {
+      options: { askOnUncertainty, shadow },
+      location: { directory: "/repo-a" },
+      agent: { transform: async (fn: (draft: any) => void) => fn({ update: () => {} }) },
+      permission: {
+        hook: async (name: string, callback: (input: any) => Promise<void>) => {
+          callbacks.set(name, callback)
+          return { dispose: async () => {} }
+        },
+      },
+      session: {
+        get: async ({ sessionID }: { sessionID: string }) => ({ id: sessionID, location: { directory: "/repo-a" } }),
+        context: async () => [
+          { id: "msg_1", type: "user", role: "user", text: "Clean up the project.", model: { providerID: "example", modelID: "main" } },
+        ],
+        create: async () => ({ id: "ses_review" }),
+        generate: async ({ prompt }: { prompt: string }) => {
+          prompts.push(prompt)
+          return { text: JSON.stringify({ decision: verdict, reasonCode: "cleanup", reason }) }
+        },
+        remove: async () => {},
+      },
+    }
+
+    const cleanup = await server.setup(context)
+    try {
+      const evaluation: any = {
+        sessionID: "ses_root",
+        agent: "build",
+        action: "shell",
+        resources: ["rm -rf ."],
+        effect: "ask",
+      }
+      await callbacks.get("evaluate")!(evaluation)
+      expect(evaluation.effect).toBe(effect)
+      expect(prompts).toHaveLength(1)
+      expect(prompts[0]!.includes('"ask"')).toBe(askOnUncertainty)
+      if (shadow) expect(evaluation.message).toBeUndefined()
+      if (verdict === "ask" && askOnUncertainty) expect(evaluation.message).toContain(reason)
+      if (verdict === "deny") expect(evaluation.message).toBe(`Auto Permissions blocked this action: ${reason}`)
     } finally {
       await cleanup?.()
     }

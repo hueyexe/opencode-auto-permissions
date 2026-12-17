@@ -235,7 +235,7 @@ describe("OpenCodeClientAdapter", () => {
     expect(deleted).toBeTrue()
   })
 
-  test("falls back to strict JSON text when structured output is unavailable", async () => {
+  test.each([false, true])("keeps structured and fallback verdicts in sync (askOnUncertainty=%s)", async (askOnUncertainty) => {
     const prompts: any[] = []
     const client = new OpenCodeClientAdapter({
       session: {
@@ -264,7 +264,7 @@ describe("OpenCodeClientAdapter", () => {
         },
         delete: async () => ({ data: true }),
       },
-    })
+    }, askOnUncertainty)
 
     await expect(client.generate({
       prompt: "review",
@@ -277,9 +277,10 @@ describe("OpenCodeClientAdapter", () => {
       reason: "Requested by the user.",
     })
     expect(prompts).toHaveLength(2)
+    expect(prompts[0].format.schema.properties.decision.enum.includes("ask")).toBe(askOnUncertainty)
     expect(prompts[1]).toMatchObject({ format: { type: "text" } })
     expect(prompts[1].parts[0].text).toContain('exactly these three keys')
-    expect(prompts[1].parts[0].text).toContain('"decision": one of "allow", "allow_session", or "deny"')
+    expect(prompts[1].parts[0].text.includes('"ask"')).toBe(askOnUncertainty)
   })
 
   test("creates the stable reviewer session with a permission ruleset that allows structured output", async () => {

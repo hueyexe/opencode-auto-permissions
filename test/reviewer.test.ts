@@ -136,6 +136,32 @@ async function settle() {
 }
 
 describe("installReviewer", () => {
+  test.each(["stable", "v2"] as const)("leaves an uncertain %s request pending without an evaluate hook", async (protocol) => {
+    const app = harness({ askOnUncertainty: true })
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "ask", reasonCode: "scope", reason: "Confirm the target." }
+    }
+    const pending = request("git fetch origin", protocol)
+    app.requests.push(pending)
+    const dispose = installReviewer(app.context, { client: app.client, protocols: [protocol] })
+    try {
+      if (protocol === "stable") {
+        app.emit("permission.asked", { id: pending.id, sessionID: pending.sessionID, permission: "bash", patterns: pending.resources })
+      } else {
+        app.emit("permission.v2.asked", pending)
+      }
+      await settle()
+      expect(reviews).toBe(1)
+      expect(app.replies).toHaveLength(0)
+      expect(app.resumptions).toHaveLength(0)
+      expect(app.requests).toEqual([pending])
+    } finally {
+      dispose()
+    }
+  })
+
   test("uses the requesting session model when no reviewer model is configured", async () => {
     const app = harness({})
     let model: Parameters<ReviewerClient["generate"]>[0]["model"] | undefined
