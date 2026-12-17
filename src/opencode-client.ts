@@ -1,5 +1,5 @@
 import type { ReviewModel, ReviewerClient } from "./types.ts"
-import { DECISION_SCHEMA, REVIEWER_AGENT_ID } from "./agent.ts"
+import { decisionSchema, REVIEWER_AGENT_ID } from "./agent.ts"
 import { randomUUID } from "node:crypto"
 import { mkdir } from "node:fs/promises"
 import { tmpdir } from "node:os"
@@ -51,7 +51,13 @@ function reviewerSessionPermissions(model: ReviewModel): SessionPermissionRule[]
 }
 
 export class OpenCodeClientAdapter implements ReviewerClient {
-  constructor(private readonly client: any) {}
+  private readonly schema
+  private readonly choiceList: string
+
+  constructor(private readonly client: any, askOnUncertainty = false) {
+    this.schema = decisionSchema(askOnUncertainty)
+    this.choiceList = this.schema.properties.decision.enum.map((kind) => JSON.stringify(kind)).join(", ")
+  }
 
   async prewarm(): Promise<void> {
     await mkdir(REVIEWER_DIRECTORY, { recursive: true })
@@ -127,7 +133,7 @@ export class OpenCodeClientAdapter implements ReviewerClient {
         agent: REVIEWER_AGENT_ID,
         format: {
           type: "json_schema",
-          schema: DECISION_SCHEMA,
+          schema: this.schema,
           retryCount: 1,
         },
         parts: [{ type: "text", text: input.prompt }],
@@ -149,7 +155,7 @@ export class OpenCodeClientAdapter implements ReviewerClient {
           format: { type: "text" },
           parts: [{
             type: "text",
-            text: `${input.prompt}\n\nStructured output was unavailable. Return only one JSON object without Markdown fences. It must have exactly these three keys:\n- "decision": one of "allow", "allow_session", or "deny"\n- "reasonCode": lower_snake_case, starting with a letter, at most 64 characters\n- "reason": one non-empty sentence, at most 240 characters\n\nExample: {"decision":"allow","reasonCode":"authorized_action","reason":"The action reasonably supports the user's request."}`,
+            text: `${input.prompt}\n\nStructured output was unavailable. Return only one JSON object without Markdown fences. It must have exactly these three keys:\n- "decision": one of ${this.choiceList}\n- "reasonCode": lower_snake_case, starting with a letter, at most 64 characters\n- "reason": one non-empty sentence, at most 240 characters\n\nExample: {"decision":"allow","reasonCode":"authorized_action","reason":"The action reasonably supports the user's request."}`,
           }],
         }
         const fallbackInput = stable
@@ -241,7 +247,7 @@ export class OpenCodeClientAdapter implements ReviewerClient {
       }, { signal: input.signal }))
       if (!isRecord(session) || typeof session.id !== "string") throw new Error("OpenCode failed to create a reviewer session")
       sessionID = session.id
-      const strictPrompt = `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly these keys: "decision" ("allow", "allow_session", or "deny"), "reasonCode" (lower_snake_case), and "reason" (one sentence).`
+      const strictPrompt = `${input.prompt}\n\nReturn only one JSON object without Markdown fences with exactly these keys: "decision" (${this.choiceList}), "reasonCode" (lower_snake_case), and "reason" (one sentence).`
       const result = unwrapData(await this.client.session.generate({ sessionID, prompt: strictPrompt }, { signal: input.signal }))
       if (!isRecord(result) || typeof result.text !== "string") throw new Error("OpenCode reviewer returned no text output")
       return JSON.parse(result.text)

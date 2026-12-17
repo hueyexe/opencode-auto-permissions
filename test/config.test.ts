@@ -10,6 +10,7 @@ describe("parseConfig", () => {
       timeoutMs: 30_000,
       userMessageCount: 8,
       shadow: false,
+      askOnUncertainty: false,
       sessionApprovals: true,
       runtime: "auto",
       diagnosticsPath: undefined,

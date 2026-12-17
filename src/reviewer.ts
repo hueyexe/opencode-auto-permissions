@@ -31,7 +31,7 @@ export interface ReviewerOverrides {
 
 export function installReviewer(context: RuntimeContext, overrides: ReviewerOverrides = {}): () => void {
   const config = parseConfig(context.options)
-  const client = overrides.client ?? new OpenCodeClientAdapter(context.client)
+  const client = overrides.client ?? new OpenCodeClientAdapter(context.client, config.askOnUncertainty)
   const inFlight = new Map<string, AbortController>()
   const sharedReviews = new Map<string, Promise<Decision>>()
   const sessionApprovals = new Set<string>()
@@ -121,7 +121,7 @@ export type EvaluateRegistrar = (
  */
 export function installEvaluateReviewer(context: RuntimeContext, register: EvaluateRegistrar): () => void {
   const config = parseConfig(context.options)
-  const client = new OpenCodeClientAdapter(context.client)
+  const client = new OpenCodeClientAdapter(context.client, config.askOnUncertainty)
   const sharedReviews = new Map<string, Promise<Decision>>()
   const sessionApprovals = new Set<string>()
   const controller = new AbortController()
@@ -197,6 +197,11 @@ async function evaluatePermission(
   try {
     const reviewed = await reviewRequest(context, runtime, request, parentSignal, startedAt)
     if (!reviewed || parentSignal.aborted) return
+    if (reviewed.decision.kind === "ask") {
+      evaluation.message ??= reviewed.decision.reason
+      writeDecision(runtime.config, request, startedAt, reviewed.decision, reviewed.source, "manual")
+      return
+    }
     if (reviewed.decision.kind === "deny") {
       evaluation.effect = "deny"
       evaluation.message = `Auto Permissions blocked this action: ${reviewed.decision.reason}`
@@ -208,7 +213,7 @@ async function evaluatePermission(
   } catch (error) {
     if (parentSignal.aborted) return
     writeFailure(runtime.config, request, startedAt, error)
-    if (failureCategory(error) === "cancelled") return
+    if (runtime.config.shadow || failureCategory(error) === "cancelled") return
     const reason = failureCategory(error) === "timeout"
       ? "Permission review timed out before a safety decision was made, so the action remains blocked. This was not a safety denial."
       : "Permission review could not complete, so the action remains blocked. This was not a safety denial."
@@ -309,6 +314,11 @@ async function reviewAndReply(
 
   const pending = await isRequestPending(context, request)
   if (!pending || parentSignal.aborted) return
+
+  if (decision.kind === "ask") {
+    writeDecision(config, request, startedAt, decision, source, "manual")
+    return
+  }
 
   if (decision.kind === "allow" || decision.kind === "allow_session") {
     const reply = decision.kind === "allow_session" && eligibleForSessionApproval(config, request, input)
@@ -586,7 +596,7 @@ async function singleModelDecision(
       if (timeout.signal.aborted && !parentSignal.aborted) throw new Error("Permission review timed out")
       throw error
     }
-    const decision = parseDecision(structured)
+    const decision = parseDecision(structured, config.askOnUncertainty)
     if (!decision) throw new Error("Reviewer returned an invalid decision")
     return decision
   } finally {

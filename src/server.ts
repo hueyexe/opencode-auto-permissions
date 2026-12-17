@@ -31,8 +31,10 @@ const v2Plugin = V2Plugin.define({
     })
     if (config.runtime === "stable") return
     if (context.location?.directory === REVIEWER_DIRECTORY) return
-    const evaluate = supportsEvaluateReview(context)
-    if (!evaluate && !supportsServerV2Review(context)) return
+    const events = supportsServerV2Review(context)
+    // In shadow mode, let the user answer immediately while the reviewer observes.
+    const evaluate = supportsEvaluateReview(context) && !(config.shadow && events)
+    if (!evaluate && !events) return
     const cleanup = evaluate
       ? installServerEvaluateReviewer(context, config.diagnosticsPath)
       : installServerV2Reviewer(context, config.diagnosticsPath)
