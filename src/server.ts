@@ -1,10 +1,12 @@
 import { Plugin as V2Plugin } from "@opencode-ai/plugin"
 import { REVIEWER_AGENT_ID, REVIEWER_SYSTEM_PROMPT, SERVER_REVIEW_MARKER } from "./agent.ts"
-import { parseConfig } from "./config.ts"
+import type { Config } from "./config.ts"
 import { denialContinuation, sameLocation, SERVER_PLUGIN_ID } from "./context.ts"
 import { describeError, writeDiagnostic } from "./diagnostics.ts"
 import { REVIEWER_DIRECTORY } from "./opencode-client.ts"
 import { installReviewer } from "./reviewer.ts"
+import { resolveConfig, SettingsStore, watchSettings } from "./settings.ts"
+import { registerSettingsRpc } from "./settings-rpc.ts"
 import { createStableRuntime, protocolForVersion } from "./stable.ts"
 import type { PermissionRequest, RuntimeContext } from "./types.ts"
 
@@ -17,37 +19,69 @@ const MAX_MESSAGES_PER_SESSION = 200
 const v2Plugin = V2Plugin.define({
   id: SERVER_PLUGIN_ID,
   async setup(context) {
-    const config = parseConfig(context.options)
-    await context.agent.transform((draft) => {
-      draft.update(REVIEWER_AGENT_ID, (agent) => {
-        if (config.model) agent.model = config.model as unknown as typeof agent.model
-        agent.system = REVIEWER_SYSTEM_PROMPT
-        agent.description = REVIEWER_DESCRIPTION
-        agent.mode = "subagent"
-        agent.hidden = true
-        agent.steps = 1
-        agent.permissions = [{ action: "*", resource: "*", effect: "deny" }]
-      })
-    })
-    if (config.runtime === "stable") return
-    if (context.location?.directory === REVIEWER_DIRECTORY) return
-    if (!supportsServerV2Review(context)) return
-    const cleanup = installServerV2Reviewer(context, config.diagnosticsPath)
-    if (!cleanup) return
-    try {
-      // Advertise that this location has an active server reviewer. The TUI
-      // fallback checks this marker instead of assuming plugin presence means
-      // the server installed a reviewer.
-      await context.agent.transform((draft) => {
+    const settings = new SettingsStore(context.options)
+    let current = settings.config
+    const getConfig = () => current
+    let serverReviewActive = false
+    let agentRegistration: { dispose?(): Promise<void> | void } | undefined
+
+    // Advertise the server reviewer only while this location owns it. The TUI
+    // fallback checks this marker instead of assuming plugin presence means
+    // the server installed a reviewer.
+    const registerAgent = async () => {
+      const next = await context.agent.transform((draft) => {
+        const config = getConfig()
         draft.update(REVIEWER_AGENT_ID, (agent) => {
-          agent.description = `${REVIEWER_DESCRIPTION} ${SERVER_REVIEW_MARKER}`
+          agent.model = config.model ? (config.model as unknown as typeof agent.model) : undefined
+          agent.system = REVIEWER_SYSTEM_PROMPT
+          agent.description = serverReviewActive
+            ? `${REVIEWER_DESCRIPTION} ${SERVER_REVIEW_MARKER}`
+            : REVIEWER_DESCRIPTION
+          agent.mode = "subagent"
+          agent.hidden = true
+          agent.steps = 1
+          agent.permissions = [{ action: "*", resource: "*", effect: "deny" }]
         })
       })
-    } catch (error) {
-      cleanup()
-      throw error
+      await agentRegistration?.dispose?.()
+      agentRegistration = next
     }
-    return cleanup
+    await registerAgent()
+
+    if (current.runtime === "stable") return
+    if (context.location?.directory === REVIEWER_DIRECTORY) return
+    if (!supportsServerV2Review(context)) return
+
+    const rpcRegistration = await registerSettingsRpc((context as any).rpc, settings, async () => {
+      current = settings.config
+      await registerAgent()
+    })
+
+    const cleanup = async () => {
+      await rpcRegistration?.dispose?.()
+      await agentRegistration?.dispose?.()
+    }
+
+    serverReviewActive = true
+    await registerAgent()
+    const stopReviewer = installServerV2Reviewer(context, getConfig)
+    if (!stopReviewer) {
+      serverReviewActive = false
+      await registerAgent()
+      await cleanup()
+      return
+    }
+    const stopWatching = watchSettings(settings.path, () => {
+      const next = settings.reload()
+      if (JSON.stringify(next) === JSON.stringify(current)) return
+      current = next
+      return registerAgent()
+    })
+    return async () => {
+      stopWatching()
+      stopReviewer()
+      await cleanup()
+    }
   },
 })
 
@@ -65,7 +99,8 @@ function supportsServerV2Review(context: unknown): boolean {
   )
 }
 
-function installServerV2Reviewer(context: any, diagnosticsPath: string | undefined): () => void {
+function installServerV2Reviewer(context: any, getConfig: () => Config): () => void {
+  const diagnostics = () => getConfig().diagnosticsPath
   const listeners = new Map<string, Set<(event: unknown) => void>>()
   const sessions = new Map<string, { id: string; parentID?: string; location?: { directory?: string; workspaceID?: string } }>()
   const messages = new Map<string, unknown[]>()
@@ -138,7 +173,7 @@ function installServerV2Reviewer(context: any, diagnosticsPath: string | undefin
       void (async () => {
         const info = await getSession(sessionID).catch(() => undefined)
         if (!info || info.parentID) {
-          writeDiagnostic(diagnosticsPath, {
+          writeDiagnostic(diagnostics(), {
             timestamp: new Date().toISOString(),
             sessionID,
             event: "resume_failed",
@@ -151,7 +186,7 @@ function installServerV2Reviewer(context: any, diagnosticsPath: string | undefin
         const text = denialContinuation(reason, kind)
         try {
           await context.session.prompt({ sessionID, text, delivery: "steer" })
-          writeDiagnostic(diagnosticsPath, {
+          writeDiagnostic(diagnostics(), {
             timestamp: new Date().toISOString(),
             sessionID,
             event: "resumed",
@@ -163,14 +198,14 @@ function installServerV2Reviewer(context: any, diagnosticsPath: string | undefin
         }
         try {
           await context.session.prompt({ sessionID, text, resume: true })
-          writeDiagnostic(diagnosticsPath, {
+          writeDiagnostic(diagnostics(), {
             timestamp: new Date().toISOString(),
             sessionID,
             event: "resumed",
             delivery: "resume_fallback",
           })
         } catch (error) {
-          writeDiagnostic(diagnosticsPath, {
+          writeDiagnostic(diagnostics(), {
             timestamp: new Date().toISOString(),
             sessionID,
             event: "resume_failed",
@@ -181,7 +216,7 @@ function installServerV2Reviewer(context: any, diagnosticsPath: string | undefin
     },
   }
 
-  const stopReviewer = installReviewer(runtimeContext, { protocols: ["v2"] })
+  const stopReviewer = installReviewer(runtimeContext, { protocols: ["v2"], getConfig })
   const stream = context.event.subscribe({
     types: ["permission.asked", "permission.replied"],
     signal: abortController.signal,
@@ -291,7 +326,7 @@ export interface PluginModule {
 }
 
 const legacyPlugin: LegacyPlugin = async (input, options = {}) => {
-  const config = parseConfig(options)
+  const config = resolveConfig(options)
   const reviewerSessions = new Map<string, ReturnType<typeof setTimeout>>()
   const stable = createStableRuntime(input.client, options, input.directory)
   let stopStableReviewer: (() => void) | undefined
@@ -305,7 +340,7 @@ const legacyPlugin: LegacyPlugin = async (input, options = {}) => {
   }
   const startStableReviewer = async () => {
     if (!(await ownsStable())) return false
-    stopStableReviewer ??= installReviewer(stable.context, { protocols: ["stable"] })
+    stopStableReviewer ??= installReviewer(stable.context, { protocols: ["stable"], getConfig: () => config })
     return true
   }
   return {

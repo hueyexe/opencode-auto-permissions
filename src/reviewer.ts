@@ -22,12 +22,14 @@ import { describeError, failureCategory, writeDiagnostic } from "./diagnostics.t
 export interface ReviewerOverrides {
   client?: ReviewerClient
   protocols?: PermissionProtocol[]
+  getConfig?: () => Config
   onDecision?(request: PermissionRequest, decision: Decision, shadow: boolean): void
   onFailure?(request: PermissionRequest, error: unknown): void
 }
 
 export function installReviewer(context: RuntimeContext, overrides: ReviewerOverrides = {}): () => void {
-  const config = parseConfig(context.options)
+  const initialConfig = parseConfig(context.options)
+  const readConfig = overrides.getConfig ?? (() => initialConfig)
   const client = overrides.client ?? new OpenCodeClientAdapter(context.client)
   const inFlight = new Map<string, AbortController>()
   const sharedReviews = new Map<string, Promise<Decision>>()
@@ -35,7 +37,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
   const sharedReviewController = new AbortController()
   const configuredProtocols: PermissionProtocol[] = overrides.protocols ?? ["stable", "v2"]
   const protocols = new Set(configuredProtocols)
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(initialConfig.diagnosticsPath, {
     timestamp: new Date().toISOString(),
     event: "plugin_started",
   })
@@ -43,11 +45,11 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
 
   const offReplied = context.data.on("permission.v2.replied", (event) => {
     const reply = normalizeRepliedEvent(event)
-    if (reply) cancelReview(config, inFlight, reply.requestID)
+    if (reply) cancelReview(readConfig(), inFlight, reply.requestID)
   })
   const offStableReplied = context.data.on("permission.replied", (event) => {
     const reply = normalizeRepliedEvent(event)
-    if (reply) cancelReview(config, inFlight, reply.requestID)
+    if (reply) cancelReview(readConfig(), inFlight, reply.requestID)
   })
 
   const offAsked = context.data.on("permission.v2.asked", (event) => {
@@ -55,6 +57,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
     if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
       return
 
+    const config = readConfig()
     const controller = new AbortController()
     const startedAt = performance.now()
     writeReceived(config, asked)
@@ -75,6 +78,7 @@ export function installReviewer(context: RuntimeContext, overrides: ReviewerOver
       : normalized
     if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
       return
+    const config = readConfig()
     const controller = new AbortController()
     const startedAt = performance.now()
     writeReceived(config, asked)

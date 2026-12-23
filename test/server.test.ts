@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { dirname } from "node:path"
 import server from "../src/server.ts"
 import { REVIEWER_SYSTEM_PROMPT, SERVER_REVIEW_MARKER } from "../src/agent.ts"
 import { REVIEWER_DIRECTORY } from "../src/opencode-client.ts"
+import { settingsPath } from "../src/settings.ts"
 
 function pluginInput() {
   return {
@@ -440,6 +443,61 @@ describe("server plugin", () => {
       expect(replies).toEqual([{ sessionID: "ses_root", requestID: "per_model", decision: "once" }])
     } finally {
       await cleanup?.()
+    }
+  })
+
+  test("uses settings file values for stable reviewer config and reviews", async () => {
+    const promptBodies: Array<Record<string, unknown>> = []
+    const replies: Array<Record<string, unknown>> = []
+    const pending = [
+      { id: "per_1", sessionID: "ses_root", permission: "bash", patterns: ["git push origin main"], always: [] },
+    ]
+    const input = pluginInput() as any
+    input.client.postSessionIdPermissionsPermissionId = async () => ({ data: true })
+    input.client.permission.list = async () => ({ data: [...pending] })
+    input.client.permission.reply = async (value: Record<string, unknown>) => {
+      replies.push(value)
+      pending.length = 0
+      return { data: true }
+    }
+    input.client.session.prompt = async (value: any) => {
+      promptBodies.push(value.body)
+      return { data: { info: { structured: { decision: "allow", reasonCode: "ok", reason: "Allowed." } } } }
+    }
+    mkdirSync(dirname(settingsPath()), { recursive: true })
+    writeFileSync(
+      settingsPath(),
+      JSON.stringify({ model: "reviewer/from-settings", variant: "low", shadow: false }),
+      "utf8",
+    )
+    try {
+      const hooks = await server.server(input, {})
+      const config: any = {}
+      await hooks.config?.(config)
+      expect(config.agent["auto-permissions-reviewer"]).toMatchObject({
+        model: "reviewer/from-settings",
+        variant: "low",
+      })
+      await hooks.event?.({
+        event: {
+          type: "permission.updated",
+          properties: {
+            id: "per_1",
+            sessionID: "ses_root",
+            permission: "bash",
+            patterns: ["git push origin main"],
+            always: [],
+            info: { version: "1.18.12" },
+          },
+        },
+      })
+      await new Promise((resolve) => setTimeout(resolve, 150))
+      expect(promptBodies[0]?.model).toEqual({ providerID: "reviewer", modelID: "from-settings" })
+      expect(promptBodies[0]?.variant).toBe("low")
+      expect(replies).toMatchObject([{ sessionID: "ses_root", requestID: "per_1", reply: "once" }])
+      await hooks.dispose?.()
+    } finally {
+      rmSync(settingsPath(), { force: true })
     }
   })
 

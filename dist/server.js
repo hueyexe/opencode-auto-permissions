@@ -8308,179 +8308,6 @@ Decision rules:
 
 Submit the final decision through the requested output format. When structured output is unavailable, return only the equivalent JSON object without Markdown fences.`;
 
-// src/diagnostics.ts
-import { mkdir, open, readFile, writeFile } from "fs/promises";
-import { homedir } from "os";
-import { dirname, join } from "path";
-var MAX_RECORDS = 100;
-var queues = new Map;
-function defaultDiagnosticsPath() {
-  const stateRoot = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
-  return join(stateRoot, "opencode", "auto-permissions", "decisions.jsonl");
-}
-function writeDiagnostic(path, record) {
-  if (!path)
-    return;
-  const previous = queues.get(path) ?? Promise.resolve();
-  const next = previous.then(() => appendBounded(path, record)).catch(() => {
-    return;
-  });
-  queues.set(path, next);
-  next.finally(() => {
-    if (queues.get(path) === next)
-      queues.delete(path);
-  });
-}
-function failureCategory(error) {
-  const message = describeError(error).message;
-  if (/timed out/i.test(message))
-    return "timeout";
-  if (error instanceof DOMException && error.name === "AbortError")
-    return "cancelled";
-  if (/invalid decision|no structured output|invalid response/i.test(message))
-    return "invalid_response";
-  return "error";
-}
-function describeError(error) {
-  const records = nestedRecords(error);
-  const name = firstString(records, ["name"]) ?? (error instanceof Error ? error.name : "Error");
-  const message = firstString(records, ["message", "detail", "reason", "error_description"]) ?? (typeof error === "string" ? error : "Unknown non-Error failure");
-  const tag = firstString(records, ["_tag", "type"]);
-  const code = firstScalar(records, ["code"]);
-  const status = firstScalar(records, ["status", "statusCode"]);
-  return {
-    name: bounded(name),
-    message: bounded(message),
-    ...tag ? { tag: bounded(tag) } : {},
-    ...code !== undefined ? { code } : {},
-    ...status !== undefined ? { status } : {}
-  };
-}
-function nestedRecords(value) {
-  const records = [];
-  let current = value;
-  for (let depth = 0;depth < 4 && typeof current === "object" && current !== null; depth++) {
-    const record = current;
-    records.push(record);
-    current = record.error ?? record.data ?? record.cause;
-  }
-  return records;
-}
-function firstString(records, keys) {
-  for (const record of records) {
-    for (const key of keys) {
-      if (typeof record[key] === "string" && record[key])
-        return record[key];
-    }
-  }
-}
-function firstScalar(records, keys) {
-  for (const record of records) {
-    for (const key of keys) {
-      const value = record[key];
-      if (typeof value === "string" || typeof value === "number")
-        return value;
-    }
-  }
-}
-function bounded(value) {
-  return value.slice(0, 500);
-}
-async function appendBounded(path, record) {
-  await mkdir(dirname(path), { recursive: true });
-  const line = JSON.stringify(record) + `
-`;
-  const existing = await readFile(path, "utf8").catch((error) => {
-    if (error.code === "ENOENT")
-      return "";
-    throw error;
-  });
-  if (existing.split(`
-`).filter(Boolean).length >= MAX_RECORDS * 2) {
-    const records = existing.split(`
-`).filter(Boolean);
-    records.push(JSON.stringify(record));
-    await writeFile(path, records.slice(-MAX_RECORDS).join(`
-`) + `
-`, { mode: 384 });
-    return;
-  }
-  const handle = await open(path, "a");
-  try {
-    await handle.appendFile(line, "utf8");
-  } finally {
-    await handle.close();
-  }
-}
-
-// src/config.ts
-var DEFAULT_TIMEOUT_MS = 30000;
-var MAX_TIMEOUT_MS = 300000;
-var DEFAULT_USER_MESSAGE_COUNT = 8;
-function parseConfig(options) {
-  const modelValue = options.model;
-  const variant = parseVariant(options.variant);
-  const model = parseModel(modelValue, variant);
-  return {
-    model,
-    modelLabel: typeof modelValue === "string" ? modelValue : undefined,
-    variant,
-    timeoutMs: boundedInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 100, MAX_TIMEOUT_MS, "timeoutMs"),
-    userMessageCount: boundedInteger(options.userMessageCount, DEFAULT_USER_MESSAGE_COUNT, 1, 20, "userMessageCount"),
-    shadow: options.shadow === true,
-    sessionApprovals: options.sessionApprovals !== false,
-    runtime: parseRuntime(options.runtime),
-    diagnosticsPath: parseDiagnosticsPath(options.debug)
-  };
-}
-function parseModel(value, variant) {
-  if (value === undefined)
-    return;
-  if (typeof value !== "string" || !value.trim()) {
-    throw new Error('Auto Permissions model must use "provider/model" form');
-  }
-  const slash = value.indexOf("/");
-  if (slash < 1 || slash === value.length - 1) {
-    throw new Error('Auto Permissions model must use "provider/model" form');
-  }
-  const providerID = value.slice(0, slash).trim();
-  const id = value.slice(slash + 1).trim();
-  if (!providerID || !id)
-    throw new Error('Auto Permissions model must use "provider/model" form');
-  return { providerID, id, ...variant ? { variant } : {} };
-}
-function parseVariant(value) {
-  if (value === undefined)
-    return;
-  if (typeof value === "string" && value.trim())
-    return value.trim();
-  throw new Error("Auto Permissions variant must be a non-empty string");
-}
-function parseDiagnosticsPath(value) {
-  if (value === undefined || value === false)
-    return;
-  if (value === true)
-    return defaultDiagnosticsPath();
-  if (typeof value === "string" && value.trim())
-    return value.trim();
-  throw new Error("Auto Permissions debug must be true, false, or a file path");
-}
-function parseRuntime(value) {
-  if (value === undefined)
-    return "auto";
-  if (value === "auto" || value === "stable" || value === "v2")
-    return value;
-  throw new Error('Auto Permissions runtime must be "auto", "stable", or "v2"');
-}
-function boundedInteger(value, fallback, minimum, maximum, name) {
-  if (value === undefined)
-    return fallback;
-  if (!Number.isInteger(value) || value < minimum || value > maximum) {
-    throw new Error(`Auto Permissions ${name} must be an integer from ${minimum} to ${maximum}`);
-  }
-  return value;
-}
-
 // src/context.ts
 var MAX_MESSAGE_CHARS = 4000;
 var AUTO_PERMISSIONS_MESSAGE_PREFIX = "[Auto Permissions] The requested action was blocked:";
@@ -8654,6 +8481,111 @@ function userText(message) {
 }
 function isPluginContinuation(text) {
   return text.trimStart().startsWith(AUTO_PERMISSIONS_MESSAGE_PREFIX);
+}
+
+// src/diagnostics.ts
+import { mkdir, open, readFile, writeFile } from "fs/promises";
+import { homedir } from "os";
+import { dirname, join } from "path";
+var MAX_RECORDS = 100;
+var queues = new Map;
+function defaultDiagnosticsPath() {
+  const stateRoot = process.env.XDG_STATE_HOME ?? join(homedir(), ".local", "state");
+  return join(stateRoot, "opencode", "auto-permissions", "decisions.jsonl");
+}
+function writeDiagnostic(path, record) {
+  if (!path)
+    return;
+  const previous = queues.get(path) ?? Promise.resolve();
+  const next = previous.then(() => appendBounded(path, record)).catch(() => {
+    return;
+  });
+  queues.set(path, next);
+  next.finally(() => {
+    if (queues.get(path) === next)
+      queues.delete(path);
+  });
+}
+function failureCategory(error) {
+  const message = describeError(error).message;
+  if (/timed out/i.test(message))
+    return "timeout";
+  if (error instanceof DOMException && error.name === "AbortError")
+    return "cancelled";
+  if (/invalid decision|no structured output|invalid response/i.test(message))
+    return "invalid_response";
+  return "error";
+}
+function describeError(error) {
+  const records = nestedRecords(error);
+  const name = firstString(records, ["name"]) ?? (error instanceof Error ? error.name : "Error");
+  const message = firstString(records, ["message", "detail", "reason", "error_description"]) ?? (typeof error === "string" ? error : "Unknown non-Error failure");
+  const tag = firstString(records, ["_tag", "type"]);
+  const code = firstScalar(records, ["code"]);
+  const status = firstScalar(records, ["status", "statusCode"]);
+  return {
+    name: bounded(name),
+    message: bounded(message),
+    ...tag ? { tag: bounded(tag) } : {},
+    ...code !== undefined ? { code } : {},
+    ...status !== undefined ? { status } : {}
+  };
+}
+function nestedRecords(value) {
+  const records = [];
+  let current = value;
+  for (let depth = 0;depth < 4 && typeof current === "object" && current !== null; depth++) {
+    const record = current;
+    records.push(record);
+    current = record.error ?? record.data ?? record.cause;
+  }
+  return records;
+}
+function firstString(records, keys) {
+  for (const record of records) {
+    for (const key of keys) {
+      if (typeof record[key] === "string" && record[key])
+        return record[key];
+    }
+  }
+}
+function firstScalar(records, keys) {
+  for (const record of records) {
+    for (const key of keys) {
+      const value = record[key];
+      if (typeof value === "string" || typeof value === "number")
+        return value;
+    }
+  }
+}
+function bounded(value) {
+  return value.slice(0, 500);
+}
+async function appendBounded(path, record) {
+  await mkdir(dirname(path), { recursive: true });
+  const line = JSON.stringify(record) + `
+`;
+  const existing = await readFile(path, "utf8").catch((error) => {
+    if (error.code === "ENOENT")
+      return "";
+    throw error;
+  });
+  if (existing.split(`
+`).filter(Boolean).length >= MAX_RECORDS * 2) {
+    const records = existing.split(`
+`).filter(Boolean);
+    records.push(JSON.stringify(record));
+    await writeFile(path, records.slice(-MAX_RECORDS).join(`
+`) + `
+`, { mode: 384 });
+    return;
+  }
+  const handle = await open(path, "a");
+  try {
+    await handle.appendFile(line, "utf8");
+  } finally {
+    await handle.close();
+  }
 }
 
 // src/opencode-client.ts
@@ -8940,6 +8872,97 @@ function isRecord2(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// src/config.ts
+var DEFAULT_TIMEOUT_MS = 30000;
+var MAX_TIMEOUT_MS = 300000;
+var DEFAULT_USER_MESSAGE_COUNT = 8;
+function parseConfig(options) {
+  const { config, issues } = readConfig(options);
+  if (issues[0])
+    throw new Error(issues[0].message);
+  return config;
+}
+function configIssues(options) {
+  return readConfig(options).issues;
+}
+function readConfig(options) {
+  const issues = [];
+  const issue = (key, message) => issues.push({ key, message });
+  const modelValue = options.model;
+  const variant = parseVariant(options.variant, issue);
+  const model = parseModel(modelValue, issue);
+  return {
+    config: {
+      model: model ? { ...model, ...variant ? { variant } : {} } : undefined,
+      modelLabel: model && typeof modelValue === "string" ? modelValue : undefined,
+      variant,
+      timeoutMs: boundedInteger(options.timeoutMs, DEFAULT_TIMEOUT_MS, 100, MAX_TIMEOUT_MS, "timeoutMs", issue),
+      userMessageCount: boundedInteger(options.userMessageCount, DEFAULT_USER_MESSAGE_COUNT, 1, 20, "userMessageCount", issue),
+      shadow: options.shadow === true,
+      sessionApprovals: options.sessionApprovals !== false,
+      runtime: parseRuntime(options.runtime, issue),
+      diagnosticsPath: parseDiagnosticsPath(options.debug, issue)
+    },
+    issues
+  };
+}
+function parseModel(value, issue) {
+  if (value === undefined)
+    return;
+  const message = 'Auto Permissions model must use "provider/model" form';
+  if (typeof value !== "string" || !value.trim()) {
+    issue("model", message);
+    return;
+  }
+  const slash = value.indexOf("/");
+  if (slash < 1 || slash === value.length - 1) {
+    issue("model", message);
+    return;
+  }
+  const providerID = value.slice(0, slash).trim();
+  const id = value.slice(slash + 1).trim();
+  if (!providerID || !id) {
+    issue("model", message);
+    return;
+  }
+  return { providerID, id };
+}
+function parseVariant(value, issue) {
+  if (value === undefined)
+    return;
+  if (typeof value === "string" && value.trim())
+    return value.trim();
+  issue("variant", "Auto Permissions variant must be a non-empty string");
+  return;
+}
+function parseDiagnosticsPath(value, issue) {
+  if (value === undefined || value === false)
+    return;
+  if (value === true)
+    return defaultDiagnosticsPath();
+  if (typeof value === "string" && value.trim())
+    return value.trim();
+  issue("debug", "Auto Permissions debug must be true, false, or a file path");
+  return;
+}
+function parseRuntime(value, issue) {
+  if (value === undefined)
+    return "auto";
+  if (value === "auto" || value === "stable" || value === "v2")
+    return value;
+  issue("runtime", 'Auto Permissions runtime must be "auto", "stable", or "v2"');
+  return "auto";
+}
+function boundedInteger(value, fallback, minimum, maximum, name, issue) {
+  if (value === undefined)
+    return fallback;
+  if (!Number.isInteger(value) || value < minimum || value > maximum) {
+    issue(name, `Auto Permissions ${name} must be an integer from ${minimum} to ${maximum}`);
+    return fallback;
+  }
+  return value;
+}
+
 // src/policy.ts
 var SHELL_COMPOSITION = /[;&|<>`\n]|\$\(|<\(|>\(/;
 function applyDeterministicPolicy(input) {
@@ -9059,7 +9082,8 @@ function isRecord3(value) {
 
 // src/reviewer.ts
 function installReviewer(context, overrides = {}) {
-  const config = parseConfig(context.options);
+  const initialConfig = parseConfig(context.options);
+  const readConfig = overrides.getConfig ?? (() => initialConfig);
   const client = overrides.client ?? new OpenCodeClientAdapter(context.client);
   const inFlight = new Map;
   const sharedReviews = new Map;
@@ -9067,7 +9091,7 @@ function installReviewer(context, overrides = {}) {
   const sharedReviewController = new AbortController;
   const configuredProtocols = overrides.protocols ?? ["stable", "v2"];
   const protocols = new Set(configuredProtocols);
-  writeDiagnostic(config.diagnosticsPath, {
+  writeDiagnostic(initialConfig.diagnosticsPath, {
     timestamp: new Date().toISOString(),
     event: "plugin_started"
   });
@@ -9077,17 +9101,18 @@ function installReviewer(context, overrides = {}) {
   const offReplied = context.data.on("permission.v2.replied", (event) => {
     const reply = normalizeRepliedEvent(event);
     if (reply)
-      cancelReview(config, inFlight, reply.requestID);
+      cancelReview(readConfig(), inFlight, reply.requestID);
   });
   const offStableReplied = context.data.on("permission.replied", (event) => {
     const reply = normalizeRepliedEvent(event);
     if (reply)
-      cancelReview(config, inFlight, reply.requestID);
+      cancelReview(readConfig(), inFlight, reply.requestID);
   });
   const offAsked = context.data.on("permission.v2.asked", (event) => {
     const asked = normalizeAskedEvent(event);
     if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
       return;
+    const config = readConfig();
     const controller = new AbortController;
     const startedAt = performance.now();
     writeReceived(config, asked);
@@ -9106,6 +9131,7 @@ function installReviewer(context, overrides = {}) {
     const asked = normalized && configuredProtocols.length === 1 ? { ...normalized, protocol: configuredProtocols[0] } : normalized;
     if (!asked || !protocols.has(asked.protocol) || inFlight.has(asked.id))
       return;
+    const config = readConfig();
     const controller = new AbortController;
     const startedAt = performance.now();
     writeReceived(config, asked);
@@ -9398,6 +9424,357 @@ function sameModelId(left, right) {
   return left.providerID === right.providerID && left.id === right.id;
 }
 
+// src/settings.ts
+import { readFileSync, unwatchFile, watchFile } from "fs";
+import { mkdir as mkdir3, rename, rm, writeFile as writeFile2 } from "fs/promises";
+import { homedir as homedir2 } from "os";
+import { dirname as dirname2, join as join3, resolve as resolve2 } from "path";
+var EDITABLE_KEYS = [
+  "model",
+  "variant",
+  "timeoutMs",
+  "userMessageCount",
+  "shadow",
+  "sessionApprovals",
+  "debug"
+];
+var FILE_KEYS = [...EDITABLE_KEYS, "runtime"];
+var DEFAULTS = {
+  model: undefined,
+  variant: undefined,
+  timeoutMs: 30000,
+  userMessageCount: 8,
+  shadow: false,
+  sessionApprovals: true,
+  debug: false
+};
+function settingsPath(env = process.env) {
+  const base = env.OPENCODE_CONFIG_DIR?.trim() ? resolve2(env.OPENCODE_CONFIG_DIR.trim()) : join3(env.XDG_CONFIG_HOME?.trim() || join3(homedir2(), ".config"), "opencode");
+  return join3(base, "auto-permissions", "settings.json");
+}
+function isRecord4(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function fieldIssues(key, value) {
+  if (key === "shadow" || key === "sessionApprovals") {
+    return typeof value === "boolean" ? [] : [{ key, message: `Auto Permissions ${key} must be true or false` }];
+  }
+  return configIssues({ [key]: value });
+}
+function readFile2(path) {
+  let text;
+  try {
+    text = readFileSync(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT")
+      return { raw: {}, values: {}, issues: [] };
+    return {
+      raw: {},
+      values: {},
+      issues: [{ key: "$file", message: `cannot read settings: ${error instanceof Error ? error.message : String(error)}` }]
+    };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { raw: {}, values: {}, issues: [{ key: "$file", message: "settings file is not valid JSON; using defaults" }] };
+  }
+  if (!isRecord4(parsed)) {
+    return { raw: {}, values: {}, issues: [{ key: "$file", message: "settings file must contain one JSON object; using defaults" }] };
+  }
+  const entries = FILE_KEYS.filter((key) => Object.hasOwn(parsed, key));
+  const issues = entries.flatMap((key) => fieldIssues(key, parsed[key]));
+  const invalid = new Set(issues.map((issue) => issue.key));
+  const values = Object.fromEntries(entries.filter((key) => !invalid.has(key)).map((key) => [key, parsed[key]]));
+  return { raw: parsed, values, issues };
+}
+function effectiveValues(options, fileValues) {
+  const effective = {};
+  FILE_KEYS.forEach((key) => {
+    const value = options[key] !== undefined ? options[key] : fileValues[key];
+    if (value !== undefined)
+      effective[key] = value;
+  });
+  return effective;
+}
+function viewFor(options, file, path) {
+  const effective = effectiveValues(options, file.values);
+  const read = readConfig(effective);
+  const config = read.config;
+  const overridden = EDITABLE_KEYS.filter((key) => options[key] !== undefined);
+  const issues = [...file.issues, ...read.issues];
+  return {
+    values: {
+      model: config.modelLabel ?? "",
+      variant: config.variant ?? "",
+      timeoutMs: config.timeoutMs,
+      userMessageCount: config.userMessageCount,
+      shadow: config.shadow,
+      sessionApprovals: config.sessionApprovals,
+      debug: config.diagnosticsPath !== undefined
+    },
+    overridden,
+    issues: dedupeIssues(issues),
+    path,
+    debugPath: config.diagnosticsPath ?? ""
+  };
+}
+function dedupeIssues(issues) {
+  const seen = new Set;
+  return issues.filter((issue) => {
+    const key = `${issue.key}:${issue.message}`;
+    if (seen.has(key))
+      return false;
+    seen.add(key);
+    return true;
+  });
+}
+function patchIssues(input) {
+  if (!isRecord4(input))
+    return [{ key: "$patch", message: "settings patch must be an object" }];
+  const issues = [];
+  const raw = {};
+  Object.keys(input).forEach((key) => {
+    if (!EDITABLE_KEYS.includes(key)) {
+      issues.push({ key, message: `unknown setting ${key}` });
+      return;
+    }
+    const value = input[key];
+    if (key === "model" || key === "variant") {
+      if (typeof value !== "string") {
+        issues.push({ key, message: `Auto Permissions ${key} must be a string` });
+        return;
+      }
+      if (value.trim())
+        raw[key] = value.trim();
+      return;
+    }
+    if (key === "shadow" || key === "sessionApprovals" || key === "debug") {
+      if (typeof value !== "boolean") {
+        issues.push({ key, message: `Auto Permissions ${key} must be true or false` });
+        return;
+      }
+      raw[key] = value;
+      return;
+    }
+    raw[key] = value;
+  });
+  if (issues.length)
+    return issues;
+  return configIssues(raw);
+}
+function patchRaw(input) {
+  const raw = {};
+  if (typeof input.model === "string" && input.model.trim())
+    raw.model = input.model.trim();
+  if (typeof input.variant === "string" && input.variant.trim())
+    raw.variant = input.variant.trim();
+  const keys = ["timeoutMs", "userMessageCount", "shadow", "sessionApprovals", "debug"];
+  keys.forEach((key) => {
+    if (input[key] !== undefined)
+      raw[key] = input[key];
+  });
+  return raw;
+}
+
+class SettingsStore {
+  path;
+  options;
+  current;
+  constructor(options, path = settingsPath()) {
+    this.options = options;
+    this.path = path;
+    this.current = this.loadConfig();
+  }
+  get config() {
+    return this.current;
+  }
+  loadConfig() {
+    const file = readFile2(this.path);
+    return parseConfig(effectiveValues(this.options, file.values));
+  }
+  reload() {
+    const file = readFile2(this.path);
+    if (file.issues.length)
+      return this.current;
+    const read = readConfig(effectiveValues(this.options, file.values));
+    if (!read.issues.length)
+      this.current = read.config;
+    return this.current;
+  }
+  view() {
+    return viewFor(this.options, readFile2(this.path), this.path);
+  }
+  async save(input) {
+    const issues = patchIssues(input);
+    if (issues.length)
+      return { ok: false, issues, view: this.view() };
+    const file = readFile2(this.path);
+    const next = { ...file.raw };
+    const raw = patchRaw(input);
+    const overridden = new Set(EDITABLE_KEYS.filter((key) => this.options[key] !== undefined));
+    const keys = Object.keys(input);
+    keys.forEach((key) => {
+      if (overridden.has(key))
+        return;
+      const value = key === "debug" && input.debug === true && typeof file.raw.debug === "string" ? file.raw.debug : raw[key];
+      if (value === DEFAULTS[key]) {
+        delete next[key];
+        return;
+      }
+      next[key] = value;
+    });
+    if (JSON.stringify(next) === JSON.stringify(file.raw)) {
+      return { ok: true, issues: [], view: this.view() };
+    }
+    try {
+      await writeAtomic(this.path, `${JSON.stringify(next, null, 2)}
+`);
+    } catch (error) {
+      return {
+        ok: false,
+        issues: [{ key: "$file", message: `cannot save settings: ${error instanceof Error ? error.message : String(error)}` }],
+        view: this.view()
+      };
+    }
+    const read = readConfig(effectiveValues(this.options, readFile2(this.path).values));
+    if (read.issues.length)
+      return { ok: false, issues: read.issues, view: this.view() };
+    this.current = read.config;
+    return { ok: true, issues: [], view: this.view() };
+  }
+}
+async function writeAtomic(path, text) {
+  const directory = dirname2(path);
+  await mkdir3(directory, { recursive: true });
+  const temporary = `${path}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    await writeFile2(temporary, text, "utf8");
+    await rename(temporary, path);
+  } catch (error) {
+    await rm(temporary, { force: true }).catch(() => {
+      return;
+    });
+    throw error;
+  }
+}
+function watchSettings(path, onChange, options = {}) {
+  let stopped = false;
+  let timer;
+  const listener = () => {
+    if (stopped)
+      return;
+    if (timer)
+      clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = undefined;
+      if (!stopped)
+        Promise.resolve(onChange()).catch(() => {
+          return;
+        });
+    }, options.debounceMs ?? 100);
+    timer.unref?.();
+  };
+  const watcher = watchFile(path, { interval: options.intervalMs ?? 1000 }, listener);
+  watcher.unref?.();
+  return () => {
+    stopped = true;
+    if (timer)
+      clearTimeout(timer);
+    unwatchFile(path, listener);
+  };
+}
+function resolveConfig(options, path) {
+  return new SettingsStore(options, path).config;
+}
+
+// src/rpc.ts
+var issueSchema = {
+  type: "object",
+  properties: {
+    key: { type: "string" },
+    message: { type: "string" }
+  },
+  required: ["key", "message"],
+  additionalProperties: false
+};
+var valuesSchema = {
+  type: "object",
+  properties: {
+    model: { type: "string" },
+    variant: { type: "string" },
+    timeoutMs: { type: "number" },
+    userMessageCount: { type: "number" },
+    shadow: { type: "boolean" },
+    sessionApprovals: { type: "boolean" },
+    debug: { type: "boolean" }
+  },
+  required: ["model", "variant", "timeoutMs", "userMessageCount", "shadow", "sessionApprovals", "debug"],
+  additionalProperties: false
+};
+var patchSchema = {
+  type: "object",
+  properties: valuesSchema.properties,
+  additionalProperties: false
+};
+var viewSchema = {
+  type: "object",
+  properties: {
+    values: valuesSchema,
+    overridden: { type: "array", items: { type: "string" } },
+    issues: { type: "array", items: issueSchema },
+    path: { type: "string" },
+    debugPath: { type: "string" }
+  },
+  required: ["values", "overridden", "issues", "path", "debugPath"],
+  additionalProperties: false
+};
+var AUTO_PERMISSIONS_RPC_ID = "opencode.auto-permissions";
+var AutoPermissionsRpc = {
+  id: AUTO_PERMISSIONS_RPC_ID,
+  methods: {
+    settings: {
+      input: { type: "object", additionalProperties: false },
+      output: viewSchema
+    },
+    saveSettings: {
+      input: {
+        type: "object",
+        properties: { patch: patchSchema },
+        required: ["patch"],
+        additionalProperties: false
+      },
+      output: {
+        type: "object",
+        properties: {
+          ok: { type: "boolean" },
+          issues: { type: "array", items: issueSchema },
+          view: viewSchema
+        },
+        required: ["ok", "issues", "view"],
+        additionalProperties: false
+      }
+    }
+  },
+  events: {}
+};
+
+// src/settings-rpc.ts
+async function registerSettingsRpc(rpc, settings, onChange) {
+  if (typeof rpc?.register !== "function")
+    return;
+  return rpc.register(AutoPermissionsRpc, {
+    settings: async () => settings.view(),
+    saveSettings: async (input) => {
+      const result = await settings.save(input.patch);
+      if (result.ok)
+        await onChange();
+      return result;
+    }
+  });
+}
+
 // src/stable.ts
 function createStableRuntime(injectedClient, options, directory) {
   const client = compatibleClient(injectedClient);
@@ -9439,7 +9816,7 @@ function createStableRuntime(injectedClient, options, directory) {
       let session = sessions.get(current);
       if (!session) {
         const result = unwrap(await client.session.get({ path: { id: current }, query: { directory } }));
-        if (!isRecord4(result) || typeof result.id !== "string")
+        if (!isRecord5(result) || typeof result.id !== "string")
           return sessionID;
         session = {
           id: result.id,
@@ -9522,7 +9899,7 @@ function createStableRuntime(injectedClient, options, directory) {
       if (typeof client.global?.health !== "function")
         return;
       const result = unwrap(await client.global.health());
-      return isRecord4(result) && typeof result.version === "string" ? result.version : undefined;
+      return isRecord5(result) && typeof result.version === "string" ? result.version : undefined;
     },
     emit(event) {
       const asked = normalizeAskedEvent(event);
@@ -9551,13 +9928,13 @@ function createStableRuntime(injectedClient, options, directory) {
 function latestUserRouting(messages) {
   for (let index = messages.length - 1;index >= 0; index--) {
     const message = messages[index];
-    if (!isRecord4(message))
+    if (!isRecord5(message))
       continue;
-    const info = isRecord4(message.info) ? message.info : message;
+    const info = isRecord5(message.info) ? message.info : message;
     if (info.role !== "user")
       continue;
     const agent = typeof info.agent === "string" ? info.agent : undefined;
-    const modelValue = isRecord4(info.model) ? info.model : undefined;
+    const modelValue = isRecord5(info.model) ? info.model : undefined;
     const providerID = modelValue?.providerID;
     const modelID = modelValue?.modelID ?? modelValue?.id;
     const model = typeof providerID === "string" && typeof modelID === "string" ? { providerID, modelID } : undefined;
@@ -9577,7 +9954,7 @@ async function waitForIdle(client, sessionID, directory, signal) {
   }
   for (let attempt = 0;attempt < 50 && !signal.aborted; attempt++) {
     const statuses = unwrap(await client.session.status({ query: { directory } }));
-    if (!isRecord4(statuses) || !isRecord4(statuses[sessionID]) || statuses[sessionID].type === "idle")
+    if (!isRecord5(statuses) || !isRecord5(statuses[sessionID]) || statuses[sessionID].type === "idle")
       return true;
     await delay2(100, signal);
   }
@@ -9603,7 +9980,7 @@ function protocolForVersion(version) {
   return major >= 2 ? "v2" : "stable";
 }
 function compatibleClient(value) {
-  if (isRecord4(value))
+  if (isRecord5(value))
     return value;
   throw new Error("OpenCode compatible authenticated client is unavailable");
 }
@@ -9611,18 +9988,18 @@ function unwrap(result) {
   if (result?.error)
     throw result.error;
   let value = result?.data ?? result;
-  if (isRecord4(value) && "data" in value)
+  if (isRecord5(value) && "data" in value)
     value = value.data;
   return value;
 }
 function messageIDOf(value) {
-  if (!isRecord4(value))
+  if (!isRecord5(value))
     return;
   if (typeof value.id === "string")
     return value.id;
-  return isRecord4(value.info) && typeof value.info.id === "string" ? value.info.id : undefined;
+  return isRecord5(value.info) && typeof value.info.id === "string" ? value.info.id : undefined;
 }
-function isRecord4(value) {
+function isRecord5(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
@@ -9635,46 +10012,71 @@ var MAX_MESSAGES_PER_SESSION = 200;
 var v2Plugin = define({
   id: SERVER_PLUGIN_ID,
   async setup(context) {
-    const config = parseConfig(context.options);
-    await context.agent.transform((draft) => {
-      draft.update(REVIEWER_AGENT_ID, (agent) => {
-        if (config.model)
-          agent.model = config.model;
-        agent.system = REVIEWER_SYSTEM_PROMPT;
-        agent.description = REVIEWER_DESCRIPTION;
-        agent.mode = "subagent";
-        agent.hidden = true;
-        agent.steps = 1;
-        agent.permissions = [{ action: "*", resource: "*", effect: "deny" }];
+    const settings = new SettingsStore(context.options);
+    let current = settings.config;
+    const getConfig = () => current;
+    let serverReviewActive = false;
+    let agentRegistration;
+    const registerAgent = async () => {
+      const next = await context.agent.transform((draft) => {
+        const config = getConfig();
+        draft.update(REVIEWER_AGENT_ID, (agent) => {
+          agent.model = config.model ? config.model : undefined;
+          agent.system = REVIEWER_SYSTEM_PROMPT;
+          agent.description = serverReviewActive ? `${REVIEWER_DESCRIPTION} ${SERVER_REVIEW_MARKER}` : REVIEWER_DESCRIPTION;
+          agent.mode = "subagent";
+          agent.hidden = true;
+          agent.steps = 1;
+          agent.permissions = [{ action: "*", resource: "*", effect: "deny" }];
+        });
       });
-    });
-    if (config.runtime === "stable")
+      await agentRegistration?.dispose?.();
+      agentRegistration = next;
+    };
+    await registerAgent();
+    if (current.runtime === "stable")
       return;
     if (context.location?.directory === REVIEWER_DIRECTORY)
       return;
     if (!supportsServerV2Review(context))
       return;
-    const cleanup = installServerV2Reviewer(context, config.diagnosticsPath);
-    if (!cleanup)
+    const rpcRegistration = await registerSettingsRpc(context.rpc, settings, async () => {
+      current = settings.config;
+      await registerAgent();
+    });
+    const cleanup = async () => {
+      await rpcRegistration?.dispose?.();
+      await agentRegistration?.dispose?.();
+    };
+    serverReviewActive = true;
+    await registerAgent();
+    const stopReviewer = installServerV2Reviewer(context, getConfig);
+    if (!stopReviewer) {
+      serverReviewActive = false;
+      await registerAgent();
+      await cleanup();
       return;
-    try {
-      await context.agent.transform((draft) => {
-        draft.update(REVIEWER_AGENT_ID, (agent) => {
-          agent.description = `${REVIEWER_DESCRIPTION} ${SERVER_REVIEW_MARKER}`;
-        });
-      });
-    } catch (error) {
-      cleanup();
-      throw error;
     }
-    return cleanup;
+    const stopWatching = watchSettings(settings.path, () => {
+      const next = settings.reload();
+      if (JSON.stringify(next) === JSON.stringify(current))
+        return;
+      current = next;
+      return registerAgent();
+    });
+    return async () => {
+      stopWatching();
+      stopReviewer();
+      await cleanup();
+    };
   }
 });
 function supportsServerV2Review(context) {
   const value = context;
   return typeof value?.event?.subscribe === "function" && typeof value?.permission?.list === "function" && typeof value?.permission?.reply === "function" && typeof value?.session?.get === "function" && typeof value?.session?.context === "function" && typeof value?.session?.create === "function" && typeof value?.session?.generate === "function" && typeof value?.session?.remove === "function";
 }
-function installServerV2Reviewer(context, diagnosticsPath) {
+function installServerV2Reviewer(context, getConfig) {
+  const diagnostics = () => getConfig().diagnosticsPath;
   const listeners = new Map;
   const sessions = new Map;
   const messages = new Map;
@@ -9685,12 +10087,12 @@ function installServerV2Reviewer(context, diagnosticsPath) {
     if (cached)
       return cached;
     const fetched = unwrapServerData(await context.session.get({ sessionID }));
-    if (!isRecord5(fetched) || typeof fetched.id !== "string")
+    if (!isRecord6(fetched) || typeof fetched.id !== "string")
       return;
     const info = {
       id: fetched.id,
       ...typeof fetched.parentID === "string" ? { parentID: fetched.parentID } : {},
-      ...isRecord5(fetched.location) ? { location: fetched.location } : {}
+      ...isRecord6(fetched.location) ? { location: fetched.location } : {}
     };
     setBounded(sessions, sessionID, info, MAX_SESSION_CACHE);
     return info;
@@ -9727,7 +10129,7 @@ function installServerV2Reviewer(context, diagnosticsPath) {
         get: (sessionID) => sessions.get(sessionID),
         message: {
           list: (sessionID) => messages.get(sessionID) ?? [],
-          get: (sessionID, messageID) => (messages.get(sessionID) ?? []).find((message) => isRecord5(message) && message.id === messageID),
+          get: (sessionID, messageID) => (messages.get(sessionID) ?? []).find((message) => isRecord6(message) && message.id === messageID),
           sync: async (sessionID) => {
             const list = unwrapServerData(await context.session.context({ sessionID }));
             const bounded = Array.isArray(list) ? list.slice(-MAX_MESSAGES_PER_SESSION) : [];
@@ -9752,7 +10154,7 @@ function installServerV2Reviewer(context, diagnosticsPath) {
           return;
         });
         if (!info || info.parentID) {
-          writeDiagnostic(diagnosticsPath, {
+          writeDiagnostic(diagnostics(), {
             timestamp: new Date().toISOString(),
             sessionID,
             event: "resume_failed",
@@ -9763,7 +10165,7 @@ function installServerV2Reviewer(context, diagnosticsPath) {
         const text = denialContinuation(reason, kind);
         try {
           await context.session.prompt({ sessionID, text, delivery: "steer" });
-          writeDiagnostic(diagnosticsPath, {
+          writeDiagnostic(diagnostics(), {
             timestamp: new Date().toISOString(),
             sessionID,
             event: "resumed",
@@ -9773,14 +10175,14 @@ function installServerV2Reviewer(context, diagnosticsPath) {
         } catch {}
         try {
           await context.session.prompt({ sessionID, text, resume: true });
-          writeDiagnostic(diagnosticsPath, {
+          writeDiagnostic(diagnostics(), {
             timestamp: new Date().toISOString(),
             sessionID,
             event: "resumed",
             delivery: "resume_fallback"
           });
         } catch (error) {
-          writeDiagnostic(diagnosticsPath, {
+          writeDiagnostic(diagnostics(), {
             timestamp: new Date().toISOString(),
             sessionID,
             event: "resume_failed",
@@ -9790,7 +10192,7 @@ function installServerV2Reviewer(context, diagnosticsPath) {
       })();
     }
   };
-  const stopReviewer = installReviewer(runtimeContext, { protocols: ["v2"] });
+  const stopReviewer = installReviewer(runtimeContext, { protocols: ["v2"], getConfig });
   const stream = context.event.subscribe({
     types: ["permission.asked", "permission.replied"],
     signal: abortController.signal
@@ -9800,11 +10202,11 @@ function installServerV2Reviewer(context, diagnosticsPath) {
       for await (const event of stream) {
         if (abortController.signal.aborted)
           break;
-        if (!isRecord5(event) || typeof event.type !== "string")
+        if (!isRecord6(event) || typeof event.type !== "string")
           continue;
         if (event.type === "permission.asked") {
-          const eventLocation = isRecord5(event.location) ? event.location : undefined;
-          const sessionID = isRecord5(event.data) && typeof event.data.sessionID === "string" ? event.data.sessionID : undefined;
+          const eventLocation = isRecord6(event.location) ? event.location : undefined;
+          const sessionID = isRecord6(event.data) && typeof event.data.sessionID === "string" ? event.data.sessionID : undefined;
           const resolvedLocation = eventLocation ?? (sessionID ? (await getSession(sessionID).catch(() => {
             return;
           }))?.location : undefined);
@@ -9835,16 +10237,16 @@ function setBounded(map, key, value, limit) {
 }
 function unwrapServerData(result) {
   let value = result;
-  for (let depth = 0;depth < 3 && isRecord5(value) && "data" in value; depth++) {
+  for (let depth = 0;depth < 3 && isRecord6(value) && "data" in value; depth++) {
     value = value.data;
   }
   return value;
 }
-function isRecord5(value) {
+function isRecord6(value) {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 var legacyPlugin = async (input, options = {}) => {
-  const config = parseConfig(options);
+  const config = resolveConfig(options);
   const reviewerSessions = new Map;
   const stable = createStableRuntime(input.client, options, input.directory);
   let stopStableReviewer;
@@ -9862,7 +10264,7 @@ var legacyPlugin = async (input, options = {}) => {
   const startStableReviewer = async () => {
     if (!await ownsStable())
       return false;
-    stopStableReviewer ??= installReviewer(stable.context, { protocols: ["stable"] });
+    stopStableReviewer ??= installReviewer(stable.context, { protocols: ["stable"], getConfig: () => config });
     return true;
   };
   return {
