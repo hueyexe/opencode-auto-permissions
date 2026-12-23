@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "opencode-auto-permissions"
+name = "Auto Permissions"
+version = "0.2.16"
+contract = "1.22"
+entry = "init.ts"
+description = "Configure automatic permission review"
+capabilities = ["server-rpc"]

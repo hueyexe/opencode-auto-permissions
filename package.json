@@ -19,22 +19,29 @@
   "exports": {
     ".": "./dist/server.js",
     "./server": "./dist/v1-server.js",
-    "./tui": "./dist/tui.js"
+    "./tui": "./dist/tui.js",
+    "./rpc": "./dist/rpc.js",
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "dist",
+    "gui",
     "LICENSE",
     "README.md"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun build src/server.ts src/tui.ts src/v1-server.ts --outdir dist --target bun --format esm",
-    "check": "tsc --noEmit",
+    "build": "bun scripts/sync-gui-version.ts && rm -rf dist && bun build src/server.ts src/tui.ts src/v1-server.ts src/rpc.ts --outdir dist --target bun --format esm",
+    "check": "tsc --noEmit && tsc -p gui/tsconfig.json --noEmit",
     "test": "bun test",
     "test:coverage": "bun test --coverage",
     "test:stable": "bun run scripts/test-runtime.ts stable",
     "test:v2": "bun run scripts/test-runtime.ts v2",
     "verify": "bun run check && bun run test && bun run build && bun run test:package",
-    "test:package": "bun test test/package.test.ts"
+    "test:package": "bun test test/package.test.ts",
+    "dev:prepare": "bun run build && bun scripts/dev-desktop.ts prepare",
+    "dev:desktop": "bun run build && bun scripts/dev-desktop.ts launch",
+    "dev:watch": "bun build src/server.ts src/tui.ts src/v1-server.ts src/rpc.ts --outdir dist --target bun --format esm --watch",
+    "dev:cli": "bun run build && bun scripts/dev-desktop.ts cli"
   },
   "keywords": [
     "opencode",
@@ -50,6 +57,7 @@
   "devDependencies": {
     "@opencode-ai/plugin": "0.0.0-beta-19271",
     "@opencode-ai/sdk": "0.0.0-beta-19271",
+    "@opencode/plugin": "^2.6.7",
     "@opentui/core": "0.4.5",
     "@opentui/keymap": "0.4.5",
     "@opentui/solid": "0.4.5",

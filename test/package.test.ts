@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import { resolve } from "node:path"
 import packageJson from "../package.json"
 
@@ -11,7 +12,10 @@ describe("built package", () => {
     expect(packageJson.exports).toMatchObject({
       "./server": "./dist/v1-server.js",
       "./tui": "./dist/tui.js",
+      "./rpc": "./dist/rpc.js",
+      "./gui-experimental": "./gui/plugin.toml",
     })
+    expect(packageJson.files).toContain("gui")
   })
 
   test("exports both current-beta and transitional TUI entrypoints", async () => {
@@ -34,5 +38,14 @@ describe("built package", () => {
     expect(typeof v1Server.default.server).toBe("function")
     expect(typeof v1Server.default.setup).toBe("function")
     expect(v1Server.default.tui).toBeUndefined()
+
+    const rpc = await import(resolve(dist, "rpc.js") + `?test=${Date.now()}`)
+    expect(rpc.AutoPermissionsRpc.id).toBe("opencode.auto-permissions")
+    expect(Object.keys(rpc.AutoPermissionsRpc.methods)).toEqual(["settings", "saveSettings"])
+
+    const manifest = readFileSync(resolve(import.meta.dir, "../gui/plugin.toml"), "utf8")
+    expect(manifest).toContain(`version = "${packageJson.version}"`)
+    expect(manifest).toContain('contract = "1.22"')
+    expect(manifest).toContain('capabilities = ["server-rpc"]')
   })
 })

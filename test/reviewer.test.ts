@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { parseConfig } from "../src/config.ts"
 import { installReviewer } from "../src/reviewer.ts"
 import type { PermissionRequest, ReviewerClient, RuntimeContext } from "../src/types.ts"
 
@@ -136,6 +137,32 @@ async function settle() {
 }
 
 describe("installReviewer", () => {
+  test("reads updated config for later requests without reinstalling", async () => {
+    const app = harness({})
+    const models: Parameters<ReviewerClient["generate"]>[0]["model"][] = []
+    app.client.generate = async (input) => {
+      models.push(input.model)
+      return { decision: "allow", reasonCode: "requested_action", reason: "The user requested this action." }
+    }
+    let config = parseConfig({ model: "reviewer/first" })
+    const dispose = installReviewer(app.context, { client: app.client, getConfig: () => config })
+
+    app.requests.push(request("git push one", "v2", "per_1"))
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    config = parseConfig({ model: "reviewer/second" })
+    app.requests.push(request("git push two", "v2", "per_2"))
+    app.emit("permission.v2.asked", app.requests[0])
+    await settle()
+
+    expect(models).toEqual([
+      { providerID: "reviewer", id: "first" },
+      { providerID: "reviewer", id: "second" },
+    ])
+    dispose()
+  })
+
   test("uses the requesting session model when no reviewer model is configured", async () => {
     const app = harness({})
     let model: Parameters<ReviewerClient["generate"]>[0]["model"] | undefined

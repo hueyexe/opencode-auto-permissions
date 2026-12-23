@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test"
+import { mkdirSync, rmSync, writeFileSync } from "node:fs"
+import { dirname } from "node:path"
 import plugin from "../src/tui.ts"
+import { settingsPath } from "../src/settings.ts"
 import type { Context } from "@opencode-ai/plugin/tui/plugin"
 
 function context(version: string): { context: Context; subscriptions: string[] } {
@@ -406,6 +409,63 @@ describe("TUI plugin multi-client deduplication", () => {
       "permission.asked",
     ])
     dispose?.()
+  })
+
+  test("uses settings file values when the TUI owns V2 review", async () => {
+    const handlers = new Map<string, Set<(event: unknown) => void>>()
+    const generatedModels: unknown[] = []
+    const replies: unknown[] = []
+    const pending = [
+      { id: "per_1", sessionID: "ses_root", action: "shell", resources: ["git push origin main"], save: [] },
+    ]
+    const app = {
+      options: {},
+      location: { directory: "/repo-a" },
+      client: {
+        plugin: { list: async () => ({ data: [] }) },
+        session: {
+          create: async (input: { model: unknown }) => {
+            generatedModels.push(input.model)
+            return { id: "ses_review" }
+          },
+          generate: async () => ({ text: '{"decision":"allow","reasonCode":"ok","reason":"Allowed."}' }),
+          interrupt: async () => {},
+          remove: async () => {},
+        },
+        permission: {
+          reply: async (input: unknown) => replies.push(input),
+        },
+      },
+      data: {
+        on(type: string, handler: (event: unknown) => void) {
+          const set = handlers.get(type) ?? new Set()
+          set.add(handler)
+          handlers.set(type, set)
+          return () => set.delete(handler)
+        },
+        session: {
+          root: (id: string) => id,
+          get: (id: string) => ({ id }),
+          message: { list: () => [], get: () => undefined, sync: async () => {} },
+          permission: { list: () => pending, sync: async () => {} },
+        },
+      },
+      ui: { toast: { show() {} } },
+    } as unknown as Context
+    mkdirSync(dirname(settingsPath()), { recursive: true })
+    writeFileSync(settingsPath(), JSON.stringify({ model: "reviewer/from-settings", variant: "low" }), "utf8")
+    const dispose = await plugin.setup(app)
+    try {
+      for (const handler of handlers.get("permission.v2.asked") ?? []) {
+        handler({ type: "permission.v2.asked", data: pending[0] })
+      }
+      await settle()
+      expect(generatedModels).toEqual([{ providerID: "reviewer", id: "from-settings", variant: "low" }])
+      expect(replies).toEqual([{ sessionID: "ses_root", requestID: "per_1", decision: "once" }])
+    } finally {
+      dispose?.()
+      rmSync(settingsPath(), { force: true })
+    }
   })
 
   test("ignores permission events from another location when running in TUI fallback mode", async () => {

@@ -1,0 +1,4 @@
+{
+  "extends": "@opencode/plugin/gui-experimental/tsconfig.json",
+  "include": ["init.ts"]
+}

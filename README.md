@@ -158,6 +158,17 @@ Concurrent identical requests share one model review. Once a narrow, non-sensiti
 
 The plugin does not force a universal reasoning level because variant names differ by provider. Omitting `variant` uses the selected model's variant. Avoid high or maximum reasoning for permission review unless your policy requires unusually complex analysis.
 
+### Desktop settings
+
+On OpenCode Desktop, current builds show an **Auto Permissions** page under
+Settings. It saves to `<opencode config dir>/auto-permissions/settings.json`
+(global only) and applies to the server-side reviewer without a restart.
+
+Plugin options in `opencode.json(c)` still take precedence. A setting supplied
+there is shown as managed in the page and is not overwritten by a save. The
+file is plain JSON; stable and TUI runtimes read it at startup and pick up
+changes after a reload. Permission rules themselves stay in `opencode.json(c)`.
+
 ## Compatibility
 
 The compatibility baseline was acceptance-tested in the real TUI with:
@@ -177,6 +188,15 @@ Development requires [Bun](https://bun.sh/) and Node.js 22 or later:
 ```bash
 bun install
 bun run verify
+```
+
+To run this checkout inside OpenCode Desktop while developing, use the local
+harness described in [Development](dev/README.md):
+
+```bash
+bun run dev:prepare
+# or, after closing Desktop:
+bun run dev:desktop
 ```
 
 `verify` runs strict TypeScript checks, the test suite, a production build, and package export smoke tests. Isolated runtime launchers are also available:

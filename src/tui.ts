@@ -2,9 +2,10 @@ import { Plugin } from "@opencode-ai/plugin/tui"
 import type { Context } from "@opencode-ai/plugin/tui/plugin"
 import { REVIEWER_AGENT_ID, SERVER_REVIEW_MARKER } from "./agent.ts"
 import { denialContinuation, sameLocation, SERVER_PLUGIN_ID } from "./context.ts"
-import { parseConfig } from "./config.ts"
+
 import { describeError, writeDiagnostic } from "./diagnostics.ts"
 import { installReviewer } from "./reviewer.ts"
+import { resolveConfig } from "./settings.ts"
 import { protocolForVersion } from "./stable.ts"
 import type { DenialKind, RuntimeContext } from "./types.ts"
 import { PLUGIN_VERSION } from "./version.ts"
@@ -15,7 +16,8 @@ const plugin = Plugin.define({
   id,
   async setup(context) {
     if (await serverOwnsV2Review(context)) return
-    const dispose = installReviewer(fromContext(context), { protocols: ["v2"] })
+    const config = resolveConfig(context.options)
+    const dispose = installReviewer(fromContext(context), { protocols: ["v2"], getConfig: () => config })
     return reconcileServerOwnership(context, dispose)
   },
 })
@@ -130,7 +132,8 @@ type LegacyTuiPlugin = (api: LegacyTuiApi, options: Readonly<Record<string, unkn
 
 export const tui: LegacyTuiPlugin = async (api, options) => {
   if (await isStableRuntime(api.client)) return
-  const dispose = installReviewer(fromLegacyApi(api, options ?? {}), { protocols: ["v2"] })
+  const config = resolveConfig(options ?? {})
+  const dispose = installReviewer(fromLegacyApi(api, options ?? {}), { protocols: ["v2"], getConfig: () => config })
   api.lifecycle.onDispose(dispose)
 }
 
@@ -178,7 +181,7 @@ function recordEnvironment(
   client: unknown,
   sessionData: unknown,
 ): void {
-  const config = parseConfig(options)
+  const config = resolveConfig(options)
   if (!config.diagnosticsPath) return
   writeDiagnostic(config.diagnosticsPath, {
     timestamp: new Date().toISOString(),
@@ -219,7 +222,7 @@ async function resumeV2Session(
   reason: string,
   kind: DenialKind = "denied",
 ): Promise<void> {
-  const config = parseConfig(context.options)
+  const config = resolveConfig(context.options)
   // A denial inside a subagent lands after OpenCode has already errored the
   // parent's task handle. Never resume a child or an unknown session; only a
   // resolved root session can be continued safely.
