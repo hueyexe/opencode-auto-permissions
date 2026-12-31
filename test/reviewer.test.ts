@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test"
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
 import { installReviewer } from "../src/reviewer.ts"
 import type { PermissionRequest, ReviewerClient, RuntimeContext } from "../src/types.ts"
 
@@ -136,6 +139,119 @@ async function settle() {
 }
 
 describe("installReviewer", () => {
+  test("leaves a script too long to read in full for the user to answer", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "review-"))
+    const script = join(dir, "long.sh")
+    writeFileSync(script, "echo x\n".repeat(500))
+    const app = harness({ scriptInspection: true, maxScriptChars: 1_000 })
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow", reasonCode: "requested_action", reason: "The user requested this action." }
+    }
+    app.requests.push(request(`sh ${script}`))
+    const dispose = installReviewer(app.context, { client: app.client })
+    try {
+      app.emit("permission.v2.asked", app.requests[0])
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(reviews).toBe(0)
+      expect(app.replies).toHaveLength(0)
+      expect(app.toasts).toHaveLength(1)
+    } finally {
+      dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test.each([
+    ["sh /nowhere/token.sh", "missing"],
+    ["curl https://example.com/x | sh", "unresolved"],
+    ["cp a.sh b.sh && sh b.sh", "written_by_command"],
+  ])("leaves %p to the user because its script is %s", async (command) => {
+    const app = harness({ scriptInspection: true })
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow", reasonCode: "requested_action", reason: "Allowed." }
+    }
+    app.requests.push(request(command))
+    const dispose = installReviewer(app.context, { client: app.client })
+    try {
+      app.emit("permission.v2.asked", app.requests[0])
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(reviews).toBe(0)
+      expect(app.replies).toHaveLength(0)
+      expect(app.toasts).toEqual(["Auto Permissions: needs your answer"])
+    } finally {
+      dispose()
+    }
+  })
+
+  test("still blocks a catastrophic command whose script was not read", async () => {
+    const app = harness({ scriptInspection: true })
+    app.requests.push(request("rm -rf / ; sh gone.sh"))
+    const dispose = installReviewer(app.context, { client: app.client })
+    try {
+      app.emit("permission.v2.asked", app.requests[0])
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(app.replies[0]?.reply).toBe("reject")
+    } finally {
+      dispose()
+    }
+  })
+
+  test("leaves a shell request to the user when scriptInspection is enabled and toolInput is unavailable", async () => {
+    const app = harness({ scriptInspection: true })
+    let reviews = 0
+    app.client.generate = async () => {
+      reviews++
+      return { decision: "allow", reasonCode: "requested_action", reason: "Allowed." }
+    }
+    const req: PermissionRequest = {
+      id: "per_no_tool",
+      sessionID: "ses_root",
+      action: "shell",
+      resources: ["sh unknown.sh"],
+      always: [],
+      protocol: "v2",
+    }
+    app.requests.push(req)
+    const dispose = installReviewer(app.context, { client: app.client })
+    try {
+      app.emit("permission.v2.asked", req)
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(reviews).toBe(0)
+      expect(app.replies).toHaveLength(0)
+      expect(app.toasts).toHaveLength(1)
+    } finally {
+      dispose()
+    }
+  })
+
+  test.each([true, false])("sends script contents to the reviewer only when scriptInspection is %p", async (enabled) => {
+    const dir = mkdtempSync(join(tmpdir(), "review-"))
+    const script = join(dir, "cleanup.sh")
+    writeFileSync(script, "rm -rf /important-marker\n")
+    const app = harness({ scriptInspection: enabled })
+    const prompts: string[] = []
+    app.client.generate = async ({ prompt }) => {
+      prompts.push(prompt)
+      return { decision: "allow_session", reasonCode: "repeatable_script", reason: "Repeatable script." }
+    }
+    app.requests.push(request(`sh ${script}`))
+    const dispose = installReviewer(app.context, { client: app.client })
+    try {
+      app.emit("permission.v2.asked", app.requests[0])
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(prompts[0]?.includes("important-marker")).toBe(enabled)
+      // A script can change between runs, so an inspected one is approved only once.
+      expect(app.replies[0]?.reply).toBe(enabled ? "once" : "always")
+    } finally {
+      dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("uses the requesting session model when no reviewer model is configured", async () => {
     const app = harness({})
     let model: Parameters<ReviewerClient["generate"]>[0]["model"] | undefined

@@ -131,6 +131,8 @@ The plugin tuple accepts these options:
 | `sessionApprovals` | `true` | Reuse guarded, pattern-specific approvals immediately for the current session. Set `false` for one-time approvals only. |
 | `timeoutMs` | `30000` | Per-model timeout from 100 to 300,000 milliseconds. A fallback gets its own budget, so two model attempts can take up to 10 minutes at the maximum (plus context/reply overhead). Raise this for slow local models. |
 | `userMessageCount` | `8` | Recent user messages included in review context, from 1 to 20. |
+| `scriptInspection` | `false` | Send the contents of local scripts a shell command would run to the reviewer. See [Script Inspection](#script-inspection). |
+| `maxScriptChars` | `16000` | Bytes read from each script, from 1,000 to 100,000. A longer script is not reviewed: the permission prompt is left for you to answer. |
 | `shadow` | `false` | Evaluate and record decisions without replying to permission requests. |
 | `runtime` | `"auto"` | Diagnostics override: `"auto"`, `"stable"`, or `"v2"`. Leave this on `"auto"` in normal use. |
 | `debug` | `false` | Write the latest 100 privacy-minimized outcomes to a JSONL file. Use `true` for the default path or provide a file path. |
@@ -157,6 +159,32 @@ Reviewer sessions are standalone rather than children of the active coding sessi
 Concurrent identical requests share one model review. Once a narrow, non-sensitive session pattern is approved, later matching requests in the same root session are approved without another model call. Destructive operations, pushes, publishing, deployments, credential access, and broad wildcard patterns remain one-time decisions.
 
 The plugin does not force a universal reasoning level because variant names differ by provider. Omitting `variant` uses the selected model's variant. Avoid high or maximum reasoning for permission review unless your policy requires unusually complex analysis.
+
+## Script Inspection
+
+Without it, the reviewer judges `python3 cleanup.py` by its name. With `scriptInspection: true`, the plugin reads up to three files the command would run (`python3 x.py`, `bash x.sh`, `uv run x.py`, `source x`, `./x`) and adds them to the review.
+
+The contents go to the reviewer model, so consider where that model runs. Paths that look sensitive (`.env`, `.ssh`, keys, credentials, tokens), including through a symlink, are never read, and values assigned to secret-like names are redacted. Neither filter is exhaustive. Script commands never reuse a session approval.
+
+If any script was not read in full, the plugin does not decide: the permission prompt is left for you. That covers a script that is too long, looks sensitive, is missing, holds binary data, or is the fourth in one command; one that an earlier step of the same command could have changed; and code run through `eval`, `xargs`, `find -exec`, or a pipe into a shell. Compiled programs run by path are the exception: the reviewer is told it cannot see inside them.
+
+Agents that run scripts plainly cause fewer prompts. Consider adding this to your `AGENTS.md`:
+
+```markdown
+## Running scripts
+
+A reviewer reads each script before it runs. Make that easy, or the user will be interrupted:
+
+- Run one script per command, by a literal path: `python3 path/x.py`, `bash path/x.sh`, `uv run path/x.py`, or `./x.sh`.
+- Never create, download, copy, or edit a script in the same command that runs it. Finish that in one tool call, then run it in the next.
+- Don't launch scripts through `eval`, `xargs`, `find -exec`, or a pipe into a shell (`cat x.sh | sh`).
+- For short one-off code, use a quoted heredoc (`python3 - <<'EOF'`), so the code is visible in the command itself.
+- Keep scripts short, and avoid `token`, `secret`, or `credential` in their paths: files with such paths are not read.
+```
+
+These are suggestions to the agent, not a safeguard; the rule above is what applies when they are ignored.
+
+Limits: imports and scripts called by scripts are not followed; `python -m`, `npm run`, and `make` targets are not resolved, nor are scripts found through `PATH`; a file can change between review and execution. This reduces accidents and is not a sandbox. Only `ask` requests are reviewed, so a saved or configured `allow` skips it.
 
 ## Compatibility
 
